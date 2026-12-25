@@ -11,6 +11,7 @@ Build (needs `cargo` and `librtlsdr-dev`):
 Run:
 
     target/release/davis-rtlsdr              # transmitter ID 1, with status lines
+    target/release/davis-rtlsdr --table      # weather table that updates in place
     target/release/davis-rtlsdr -q --json    # one JSON object per packet, nothing else
     target/release/davis-rtlsdr --help
 

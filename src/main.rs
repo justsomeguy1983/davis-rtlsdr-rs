@@ -10,11 +10,12 @@ mod demod;
 mod protocol;
 mod rtlsdr;
 mod selftest;
+mod table;
 
 use demod::{median, Demod, Iq, FS};
 use protocol::{decode, hex, round_to, Message, Value, HOP_PATTERN, N_HOPS, US_CHANNELS};
 use std::ffi::{c_char, c_int, c_long};
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -34,6 +35,7 @@ Usage: davis-rtlsdr [options]
   --device N      RTL-SDR device index (default 0)
   --vue           Vantage Vue wind-direction formula
   --maxmissed N   missed packets before resync (default 51)
+  -t, --table     show a table that updates in place
   --json          one JSON object per line
   -q, --quiet     only print decoded packets
   -v, --verbose   diagnostic output (default)
@@ -52,6 +54,7 @@ struct Args {
     vue: bool,
     max_missed: u32,
     json: bool,
+    table: bool,
     verbose: bool,
     status: f64,
     bursts: bool,
@@ -71,6 +74,7 @@ impl Args {
             vue: false,
             max_missed: 51,
             json: false,
+            table: false,
             verbose: true,
             status: 5.0,
             bursts: false,
@@ -99,6 +103,7 @@ impl Args {
                 "--replay" => a.replay = Some(value()?),
                 "--vue" => a.vue = true,
                 "--json" => a.json = true,
+                "-t" | "--table" => a.table = true,
                 "-v" | "--verbose" => a.verbose = true,
                 "-q" | "--quiet" => a.verbose = false,
                 "--bursts" => a.bursts = true,
@@ -112,6 +117,12 @@ impl Args {
         }
         if !(1..=8).contains(&a.id) {
             return Err("--id must be 1-8".into());
+        }
+        if a.table {
+            if a.json || a.replay.is_some() {
+                return Err("--table cannot be combined with --json or --replay".into());
+            }
+            a.verbose = false; // log lines would break up the table
         }
         Ok(a)
     }
@@ -287,6 +298,9 @@ fn tune(sdr: &mut rtlsdr::Device, seq: usize, args: &Args, why: &str) -> Result<
 }
 
 fn run(args: &Args) -> Result<(), String> {
+    if args.table && !std::io::stdout().is_terminal() {
+        return Err("--table needs a terminal; use --json to write to a file or pipe".into());
+    }
     let interval = f64::from(40 + u32::from(args.id)) / 16.0;
     let cycle = N_HOPS as f64 * interval;
 
@@ -330,6 +344,10 @@ fn run(args: &Args) -> Result<(), String> {
     let mut last_ok: Option<f64> = None;
     let mut warned = false;
     let mut last_status = 0.0;
+    let mut screen = match args.table {
+        true => Some(table::Screen::open(args.id, local_clock(unix_time()))?),
+        false => None,
+    };
 
     while !STOP.load(Ordering::Relaxed) {
         sdr.read(&mut iq, CHUNK)?;
@@ -354,7 +372,11 @@ fn run(args: &Args) -> Result<(), String> {
                 freq_err_hz: pkt.freq_err_hz,
                 afc_hz: demod.afc_hz,
             };
-            emit(&msg, &rx, args)?;
+            match &mut screen {
+                Some(s) if msg.id == args.id => s.packet(&msg, t_end - age, &local_clock(rx.time)),
+                Some(_) => {}
+                None => emit(&msg, &rx, args)?,
+            }
             if msg.id != args.id {
                 n_other += 1;
                 if args.verbose {
@@ -365,7 +387,7 @@ fn run(args: &Args) -> Result<(), String> {
                 }
                 continue;
             }
-            if expected.is_none() {
+            if expected.is_none() && screen.is_none() {
                 log(format!("*** Got ID {} - locked on, now following the hop sequence", args.id));
             }
             misses = 0;
@@ -380,18 +402,31 @@ fn run(args: &Args) -> Result<(), String> {
             misses += 1;
             if misses > args.max_missed {
                 expected = None;
-                log(format!(
-                    "Lost sync after {} misses; parked on ch {} {:.4} MHz to re-acquire",
-                    misses - 1, channel(seq), channel_hz(seq, args) as f64 / 1e6
-                ));
+                if screen.is_none() {
+                    log(format!(
+                        "Lost sync after {} misses; parked on ch {} {:.4} MHz to re-acquire",
+                        misses - 1, channel(seq), channel_hz(seq, args) as f64 / 1e6
+                    ));
+                }
             } else {
                 expected = Some(due + interval);
+                if let Some(s) = &mut screen {
+                    s.missed();
+                }
                 seq += 1;
                 tune(&mut sdr, seq, args, &format!("MISSED packet, {misses} in a row"))?;
             }
         }
 
         let t = now();
+        if let Some(s) = &mut screen {
+            let status = table::Status {
+                tracking: expected.is_some(),
+                channel: channel(seq),
+                mhz: channel_hz(seq, args) as f64 / 1e6,
+            };
+            s.refresh(&status, t, &local_clock(unix_time()))?;
+        }
         if args.verbose && t - last_status >= args.status {
             last_status = t;
             let st = std::mem::take(&mut stats);
