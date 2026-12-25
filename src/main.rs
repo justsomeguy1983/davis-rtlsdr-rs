@@ -13,7 +13,7 @@ mod selftest;
 mod table;
 
 use demod::{median, Demod, Iq, FS};
-use protocol::{decode, hex, round_to, Message, Value, HOP_PATTERN, N_HOPS, US_CHANNELS};
+use protocol::{decode, hex, round_to, true_channel, Message, Value, HOP_PATTERN, N_HOPS, US_CHANNELS};
 use std::ffi::{c_char, c_int, c_long};
 use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
@@ -22,6 +22,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const CHUNK: usize = 16384; // ~61 ms
 const WINDOW: f64 = 0.30; // seconds of slack after the expected packet time
+/// Misses in a row that end a lock which no second packet has confirmed yet.
+const UNCONFIRMED_MISSES: u32 = 3;
 
 const HELP: &str = "\
 Receive Davis Vantage Pro2 / Vue ISS packets (US 902-928 MHz) with an RTL-SDR.
@@ -340,6 +342,9 @@ fn run(args: &Args) -> Result<(), String> {
     let mut rain = RainMeter::default();
     let mut expected: Option<f64> = None; // next packet time while tracking
     let mut misses = 0;
+    let mut confirmed = false; // a second packet arrived where we expected it
+    let mut parked = seq; // where we searched before the current lock
+    let mut failed_locks = 0u32;
     let (mut n_ours, mut n_other) = (0u64, 0u64);
     let mut last_ok: Option<f64> = None;
     let mut warned = false;
@@ -387,8 +392,27 @@ fn run(args: &Args) -> Result<(), String> {
                 }
                 continue;
             }
-            if expected.is_none() && screen.is_none() {
-                log(format!("*** Got ID {} - locked on, now following the hop sequence", args.id));
+            if expected.is_some() {
+                confirmed = true;
+                failed_locks = 0;
+            } else {
+                confirmed = false;
+                parked = seq;
+                // Every other try takes the channel at face value, in case the
+                // dongle's own error is so large that it looks like a leak.
+                if failed_locks % 2 == 0 {
+                    let (ch, error_hz) = true_channel(channel(seq), pkt.offset_hz, FS as f64);
+                    if ch != channel(seq) {
+                        if screen.is_none() {
+                            log(format!("Packet leaked from ch {ch} into ch {}", channel(seq)));
+                        }
+                        seq = HOP_PATTERN.iter().position(|&c| c == ch).unwrap_or(seq);
+                        demod.afc_hz = error_hz;
+                    }
+                }
+                if screen.is_none() {
+                    log(format!("*** Got ID {} - now following the hop sequence", args.id));
+                }
             }
             misses = 0;
             n_ours += 1;
@@ -400,8 +424,15 @@ fn run(args: &Args) -> Result<(), String> {
 
         if let Some(due) = expected.filter(|due| now() > due + WINDOW) {
             misses += 1;
-            if misses > args.max_missed {
+            if !confirmed && misses >= UNCONFIRMED_MISSES {
                 expected = None;
+                failed_locks += 1;
+                seq = parked;
+                demod.unlock();
+                tune(&mut sdr, seq, args, "that lock was wrong, searching again")?;
+            } else if misses > args.max_missed {
+                expected = None;
+                demod.unlock();
                 if screen.is_none() {
                     log(format!(
                         "Lost sync after {} misses; parked on ch {} {:.4} MHz to re-acquire",
@@ -410,7 +441,7 @@ fn run(args: &Args) -> Result<(), String> {
                 }
             } else {
                 expected = Some(due + interval);
-                if let Some(s) = &mut screen {
+                if let Some(s) = screen.as_mut().filter(|_| confirmed) {
                     s.missed();
                 }
                 seq += 1;
@@ -422,6 +453,7 @@ fn run(args: &Args) -> Result<(), String> {
         if let Some(s) = &mut screen {
             let status = table::Status {
                 tracking: expected.is_some(),
+                misses,
                 channel: channel(seq),
                 mhz: channel_hz(seq, args) as f64 / 1e6,
             };

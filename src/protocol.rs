@@ -153,3 +153,24 @@ pub fn decode(d: &[u8; 8], vue: bool) -> Message {
 
     Message { id: (d[0] & 7) + 1, kind, battery_low: d[0] & 0x08 != 0, raw: *d, fields }
 }
+
+/// Which channel a packet was really sent on, given the channel the dongle was
+/// tuned to and the carrier offset it was received at. Also returns the offset
+/// that remains on the real channel, which is the dongle's own frequency error.
+///
+/// A strong station leaks through the dongle's filters from nearby channels.
+/// Sampling folds it to (spacing * distance) modulo the sample rate, where it
+/// decodes perfectly well: channel 2 shows up on channel 0 at about -72 kHz.
+pub fn true_channel(tuned: usize, offset_hz: f64, sample_rate: f64) -> (usize, f64) {
+    const REACH: usize = 2; // further away, foldings get too close to each other
+    let mut best = (tuned, offset_hz);
+    for ch in tuned.saturating_sub(REACH)..=(tuned + REACH).min(N_HOPS - 1) {
+        let distance = f64::from(US_CHANNELS[ch]) - f64::from(US_CHANNELS[tuned]);
+        let folded = distance - (distance / sample_rate).round() * sample_rate;
+        let rest = offset_hz - folded;
+        if rest.abs() < best.1.abs() {
+            best = (ch, rest);
+        }
+    }
+    best
+}

@@ -120,7 +120,7 @@ fn describe(p: &[u8; 8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Value, HOP_PATTERN, N_HOPS};
+    use crate::protocol::{true_channel, Value, HOP_PATTERN, N_HOPS};
 
     fn field(p: [u8; 8], name: &str) -> Option<Value> {
         decode(&p, false).fields.into_iter().find(|(k, _)| *k == name).map(|(_, v)| v)
@@ -152,6 +152,17 @@ mod tests {
         assert_eq!(field(hum, "humidity_pct"), Some(Value::Float(68.3)));
         let rain = [0xE0, 0x04, 0x03, 0x45, 0x01, 0x05, 0x0C, 0x2B];
         assert_eq!(field(rain, "rain_count"), Some(Value::Int(69)));
+    }
+
+    #[test]
+    fn recognizes_packets_leaked_from_nearby_channels() {
+        // offsets measured on a real recording of channel 0
+        for (offset, sent_on) in [(-60980.0, 2), (-62444.0, 2), (4368.0, 0), (9062.0, 0)] {
+            let (ch, rest) = true_channel(0, offset, FS as f64);
+            assert_eq!(ch, sent_on, "offset {offset}");
+            assert!((0.0..12e3).contains(&rest), "offset {offset} leaves {rest}");
+        }
+        assert_eq!(true_channel(50, 62444.0, FS as f64).0, 48); // mirrored, at the band edge
     }
 
     #[test]

@@ -63,6 +63,8 @@ pub struct Packet {
     pub abs_idx: i64,
     pub data: [u8; 8],
     pub freq_err_hz: f64,
+    /// Carrier offset from the tuned channel, including the correction applied.
+    pub offset_hz: f64,
 }
 
 /// Counters for the status line; the receiver takes and resets them.
@@ -119,6 +121,12 @@ impl Demod {
             self.locked_until = Some(Instant::now() + Duration::from_secs(300));
         }
         pkts
+    }
+
+    /// Forget the frequency lock, so the next burst may be found at any offset.
+    pub fn unlock(&mut self) {
+        self.afc_hz = 0.0;
+        self.locked_until = None;
     }
 
     fn adjust_afc(&mut self, delta_hz: f64) {
@@ -216,8 +224,9 @@ impl Demod {
             self.recent.retain(|&(a, _)| abs_idx - a < FS as i64);
             self.recent.push((abs_idx, data));
             let freq_err_hz = carrier * FS as f64 / TAU;
+            let offset_hz = self.afc_hz + freq_err_hz;
             self.adjust_afc(0.5 * freq_err_hz);
-            pkts.push(Packet { abs_idx, data, freq_err_hz });
+            pkts.push(Packet { abs_idx, data, freq_err_hz, offset_hz });
         }
         pkts
     }

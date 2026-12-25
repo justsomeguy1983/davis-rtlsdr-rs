@@ -67,6 +67,8 @@ struct Reading {
 /// What the receiver is doing, for the header.
 pub struct Status {
     pub tracking: bool,
+    /// Expected packets missed in a row.
+    pub misses: u32,
     pub channel: usize,
     pub mhz: f64,
 }
@@ -124,9 +126,12 @@ impl Table {
 
     fn render(&self, status: &Status, now: f64, clock: &str) -> Vec<String> {
         let state = match (status.tracking, self.last_packet) {
-            (true, _) => "Receiving",
-            (false, None) => "Searching (can take over 2 minutes)",
-            (false, Some(_)) => "Signal lost, searching",
+            (true, _) if status.misses >= 3 => {
+                format!("No signal, {} packets missed in a row", status.misses)
+            }
+            (true, _) => "Receiving".into(),
+            (false, None) => "Searching (can take over 2 minutes)".into(),
+            (false, Some(_)) => "Signal lost, searching".into(),
         };
         let last = self.last_packet.map_or("none yet".into(), |t| format!("{} ago", age(now - t)));
         let rule = |l: &str, m: &str, r: &str| {
@@ -260,7 +265,7 @@ mod tests {
     use super::*;
     use crate::protocol::decode;
 
-    const STATUS: Status = Status { tracking: true, channel: 24, mhz: 914.4614 };
+    const STATUS: Status = Status { tracking: true, misses: 0, channel: 24, mhz: 914.4614 };
     const TEMP: [u8; 8] = [0x80, 0x04, 0xF9, 0x18, 0x1B, 0x00, 0x04, 0x57]; // 38.5 F
     const WARMER: [u8; 8] = [0x80, 0x04, 0xF9, 0x1B, 0xD9, 0x00, 0, 0]; // 44.5 F
 
