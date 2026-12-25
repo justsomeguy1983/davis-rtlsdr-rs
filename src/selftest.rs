@@ -21,7 +21,7 @@ const PAYLOADS: [[u8; 6]; 3] = [
 
 const OFFSET_HZ: f64 = 12e3;
 
-fn with_crc(p: [u8; 6]) -> [u8; 8] {
+pub fn with_crc(p: [u8; 6]) -> [u8; 8] {
     let c = crc16_ccitt(&p).to_be_bytes();
     [p[0], p[1], p[2], p[3], p[4], p[5], c[0], c[1]]
 }
@@ -46,7 +46,7 @@ impl Rng {
 }
 
 /// A GFSK capture as the dongle would see it.
-fn synth(packets: &[[u8; 8]], offset_hz: f64, snr_db: f64) -> Vec<Iq> {
+pub fn synth(packets: &[[u8; 8]], offset_hz: f64, snr_db: f64) -> Vec<Iq> {
     let reach = 2 * SPS as i64;
     let mut pulse: Vec<f64> = (-reach..=reach)
         .map(|i| (-0.5 * (i as f64 / SPS as f64 / 0.4).powi(2)).exp())

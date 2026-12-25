@@ -74,7 +74,8 @@ pub struct Status {
 }
 
 pub struct Table {
-    id: u8,
+    /// None until a station was heard.
+    id: Option<u8>,
     started: String,
     readings: [Option<Reading>; ROWS.len()],
     rain_total: f64,
@@ -84,7 +85,7 @@ pub struct Table {
 }
 
 impl Table {
-    fn new(id: u8, started: String) -> Self {
+    fn new(id: Option<u8>, started: String) -> Self {
         Table {
             id,
             started,
@@ -100,10 +101,7 @@ impl Table {
         self.received += 1;
         self.last_packet = Some(at);
         for (key, value) in &msg.fields {
-            let v = match value {
-                Value::Int(n) => *n as f64,
-                Value::Float(x) => *x,
-            };
+            let v = value.as_f64();
             match *key {
                 "rain_in" => self.rain_total += v,
                 key => self.set(key, v, at, clock),
@@ -139,7 +137,10 @@ impl Table {
             format!(" {l}{}{r}", widths.map(|w| "─".repeat(w)).join(m))
         };
         let mut out = vec![
-            format!(" Davis weather station {}  |  {clock}  |  {state}", self.id),
+            match self.id {
+                Some(id) => format!(" Davis weather station {id}  |  {clock}  |  {state}"),
+                None => format!(" Davis weather station  |  {clock}  |  {state}"),
+            },
             format!(
                 " Channel {} ({:.3} MHz)  |  Last packet: {last}",
                 status.channel, status.mhz
@@ -158,11 +159,7 @@ impl Table {
             };
             let mark = if now - r.at < MARK_SECS { '*' } else { ' ' };
             let number = |v: f64| format!("{v:.*}", spec.decimals);
-            let current = match spec.key {
-                BATTERY => if r.now == 0.0 { "OK" } else { "LOW" }.to_string(),
-                DIRECTION => format!("{}° {}", number(r.now), compass(r.now)),
-                _ => format!("{}{}", number(r.now), spec.unit),
-            };
+            let current = with_unit(spec, r.now);
             let low = if spec.extremes == Extremes::Both { number(r.low) } else { String::new() };
             let high = if spec.extremes == Extremes::None { String::new() } else { number(r.high) };
             let label = format!("{mark} {}", spec.label);
@@ -175,6 +172,20 @@ impl Table {
         ));
         out
     }
+}
+
+fn with_unit(spec: &RowSpec, v: f64) -> String {
+    match spec.key {
+        BATTERY => if v == 0.0 { "OK" } else { "LOW" }.to_string(),
+        DIRECTION => format!("{v:.0}° {}", compass(v)),
+        _ => format!("{v:.*}{}", spec.decimals, spec.unit),
+    }
+}
+
+/// A reading as text, such as "Temperature 38.5 °F"; None if it has no name.
+pub fn describe(key: &str, value: &Value) -> Option<String> {
+    let spec = ROWS.iter().find(|r| r.key == key)?;
+    Some(format!("{} {}", spec.label, with_unit(spec, value.as_f64())))
 }
 
 fn line(c: [&str; 6]) -> String {
@@ -210,11 +221,11 @@ pub struct Screen {
 }
 
 impl Screen {
-    pub fn open(id: u8, started: String) -> Result<Self, String> {
+    pub fn open(started: String) -> Result<Self, String> {
         // alternate screen, hidden cursor, no line wrapping, clear
         print("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J")?;
         Ok(Screen {
-            table: Table::new(id, started),
+            table: Table::new(None, started),
             frame: Vec::new(),
             drawn_at: f64::NEG_INFINITY,
         })
@@ -223,6 +234,13 @@ impl Screen {
     pub fn packet(&mut self, msg: &Message, at: f64, clock: &str) {
         self.table.update(msg, at, clock);
         self.drawn_at = f64::NEG_INFINITY; // show it at once
+    }
+
+    /// Show this station, starting over if it is not the one shown so far.
+    pub fn follow(&mut self, id: u8) {
+        if self.table.id != Some(id) {
+            self.table = Table::new(Some(id), std::mem::take(&mut self.table.started));
+        }
     }
 
     pub fn missed(&mut self) {
@@ -275,7 +293,7 @@ mod tests {
 
     #[test]
     fn table_lines_have_equal_width() {
-        let mut t = Table::new(1, "10:00:00".into());
+        let mut t = Table::new(Some(1), "10:00:00".into());
         t.update(&decode(&TEMP, false), 0.0, "10:00:01");
         let frame = t.render(&STATUS, 5000.0, "11:23:21");
         let widths: Vec<usize> = frame
@@ -288,7 +306,7 @@ mod tests {
 
     #[test]
     fn marks_only_fresh_values_and_keeps_extremes() {
-        let mut t = Table::new(1, "10:00:00".into());
+        let mut t = Table::new(Some(1), "10:00:00".into());
         t.update(&decode(&WARMER, false), 0.0, "10:00:00");
         t.update(&decode(&TEMP, false), 10.0, "10:00:10");
         let fresh = row_of(&t.render(&STATUS, 10.5, ""), "Temperature");
@@ -303,7 +321,7 @@ mod tests {
 
     #[test]
     fn rain_adds_up() {
-        let mut t = Table::new(1, String::new());
+        let mut t = Table::new(Some(1), String::new());
         for tips in [0.0, 0.02, 0.01] {
             let mut m = decode(&[0xE0, 0, 0, 0x45, 0x01, 0, 0, 0], false);
             m.fields.push(("rain_in", Value::Float(tips)));

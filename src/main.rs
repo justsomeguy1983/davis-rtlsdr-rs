@@ -9,35 +9,37 @@
 mod demod;
 mod protocol;
 mod rtlsdr;
+mod scan;
 mod selftest;
 mod table;
+mod tracker;
 
 use demod::{median, Demod, Iq, FS};
-use protocol::{decode, hex, round_to, true_channel, Message, Value, HOP_PATTERN, N_HOPS, US_CHANNELS};
+use protocol::{decode, hex, round_to, Message, Value, US_CHANNELS};
 use std::ffi::{c_char, c_int, c_long};
 use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use tracker::{Heard, Timeout, Tracker};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const CHUNK: usize = 16384; // ~61 ms
-const WINDOW: f64 = 0.30; // seconds of slack after the expected packet time
-/// Misses in a row that end a lock which no second packet has confirmed yet.
-const UNCONFIRMED_MISSES: u32 = 3;
 
 const HELP: &str = "\
 Receive Davis Vantage Pro2 / Vue ISS packets (US 902-928 MHz) with an RTL-SDR.
 
 Usage: davis-rtlsdr [options]
 
-  --id N          ISS transmitter ID 1-8 (default 1)
+  --id N          ISS transmitter ID 1-8 (default: the first station heard;
+                  give the ID if a neighbor's station is in range too)
   --gain DB       tuner gain in dB (default: automatic)
   --ppm N         dongle frequency correction, ppm
   --fc HZ         extra fixed tuning offset, Hz
   --device N      RTL-SDR device index (default 0)
   --vue           Vantage Vue wind-direction formula
-  --maxmissed N   missed packets before resync (default 51)
+  --maxmissed N   packets missed in a row before searching again (default 12)
   -t, --table     show a table that updates in place
+  --scan          list the stations in range and their IDs (2.6 minutes)
   --json          one JSON object per line
   -q, --quiet     only print decoded packets
   -v, --verbose   diagnostic output (default)
@@ -48,7 +50,8 @@ Usage: davis-rtlsdr [options]
   -h, --help      show this help";
 
 struct Args {
-    id: u8,
+    /// Station to follow; None follows the first one heard.
+    id: Option<u8>,
     gain: Option<f64>,
     ppm: i32,
     fc: i64,
@@ -57,6 +60,7 @@ struct Args {
     max_missed: u32,
     json: bool,
     table: bool,
+    scan: bool,
     verbose: bool,
     status: f64,
     bursts: bool,
@@ -68,15 +72,16 @@ struct Args {
 impl Args {
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut a = Args {
-            id: 1,
+            id: None,
             gain: None,
             ppm: 0,
             fc: 0,
             device: 0,
             vue: false,
-            max_missed: 51,
+            max_missed: 12,
             json: false,
             table: false,
+            scan: false,
             verbose: true,
             status: 5.0,
             bursts: false,
@@ -95,7 +100,7 @@ impl Args {
                 inline.take().or_else(|| args.next()).ok_or(format!("{name} needs a value"))
             };
             match name.as_str() {
-                "--id" => a.id = number(&name, &value()?)?,
+                "--id" => a.id = Some(number(&name, &value()?)?),
                 "--gain" => a.gain = Some(number(&name, &value()?)?),
                 "--ppm" => a.ppm = number(&name, &value()?)?,
                 "--fc" => a.fc = number(&name, &value()?)?,
@@ -105,6 +110,7 @@ impl Args {
                 "--replay" => a.replay = Some(value()?),
                 "--vue" => a.vue = true,
                 "--json" => a.json = true,
+                "--scan" => a.scan = true,
                 "-t" | "--table" => a.table = true,
                 "-v" | "--verbose" => a.verbose = true,
                 "-q" | "--quiet" => a.verbose = false,
@@ -117,8 +123,11 @@ impl Args {
                 return Err(format!("{name} takes no value (got {v})"));
             }
         }
-        if !(1..=8).contains(&a.id) {
+        if a.id.is_some_and(|id| !(1..=8).contains(&id)) {
             return Err("--id must be 1-8".into());
+        }
+        if a.scan && (a.table || a.json || a.replay.is_some()) {
+            return Err("--scan cannot be combined with --table, --json or --replay".into());
         }
         if a.table {
             if a.json || a.replay.is_some() {
@@ -282,30 +291,21 @@ impl Stats {
     }
 }
 
-fn channel(seq: usize) -> usize {
-    HOP_PATTERN[seq % N_HOPS]
+fn channel_mhz(channel: usize, args: &Args) -> f64 {
+    (f64::from(US_CHANNELS[channel]) + args.fc as f64) / 1e6
 }
 
-fn channel_hz(seq: usize, args: &Args) -> i64 {
-    i64::from(US_CHANNELS[channel(seq)]) + args.fc
-}
-
-fn tune(sdr: &mut rtlsdr::Device, seq: usize, args: &Args, why: &str) -> Result<(), String> {
-    let hz = channel_hz(seq, args);
+fn tune(sdr: &mut rtlsdr::Device, channel: usize, args: &Args, why: &str) -> Result<(), String> {
+    let hz = i64::from(US_CHANNELS[channel]) + args.fc;
     sdr.tune(u32::try_from(hz).map_err(|_| "--fc is out of range")?)?;
     if args.verbose && !why.is_empty() {
-        log(format!("tune -> ch {:2}  {:.4} MHz  ({why})", channel(seq), hz as f64 / 1e6));
+        log(format!("tune -> ch {channel:2}  {:.4} MHz  ({why})", channel_mhz(channel, args)));
     }
     Ok(())
 }
 
-fn run(args: &Args) -> Result<(), String> {
-    if args.table && !std::io::stdout().is_terminal() {
-        return Err("--table needs a terminal; use --json to write to a file or pipe".into());
-    }
-    let interval = f64::from(40 + u32::from(args.id)) / 16.0;
-    let cycle = N_HOPS as f64 * interval;
-
+/// Open the dongle and set everything but the frequency.
+fn open_radio(args: &Args) -> Result<rtlsdr::Device, String> {
     log(format!("Opening RTL-SDR device #{} ...", args.device));
     let mut sdr = rtlsdr::Device::open(args.device).map_err(|e| {
         format!("{e}\n  Is another program using the dongle? Is your user in the plugdev group?")
@@ -324,14 +324,63 @@ fn run(args: &Args) -> Result<(), String> {
         "Sample rate {rate} S/s, gain {gain}, ppm {}, tuning offset {} Hz",
         args.ppm, args.fc
     ));
+    Ok(sdr)
+}
 
-    let mut seq = 0;
-    tune(&mut sdr, seq, args, "")?;
+/// Listen on one channel for a full hop cycle and list the stations heard.
+fn run_scan(args: &Args) -> Result<(), String> {
+    let mut sdr = open_radio(args)?;
+    tune(&mut sdr, 0, args, "")?;
     sdr.reset_buffer()?;
     log(format!(
-        "Listening for ID {} on ch {} {:.4} MHz (packet every {interval:.4} s; first packet can \
-         take up to {cycle:.0} s while the ISS hops back to this channel)",
-        args.id, channel(seq), channel_hz(seq, args) as f64 / 1e6
+        "Scanning for Davis stations, about {:.1} minutes. Ctrl+C stops early.",
+        scan::SCAN_SECS / 60.0
+    ));
+    let live = std::io::stderr().is_terminal(); // show a countdown
+    let start = Instant::now();
+    let mut scan = scan::Scan::new(args.vue);
+    let mut iq = Vec::with_capacity(CHUNK);
+    let mut shown = u64::MAX;
+    while !STOP.load(Ordering::Relaxed) {
+        let left = scan::SCAN_SECS - start.elapsed().as_secs_f64();
+        if left <= 0.0 {
+            break;
+        }
+        if live && left as u64 != shown {
+            shown = left as u64;
+            eprint!("\r# {shown} s left \x1b[K");
+        }
+        sdr.read(&mut iq, CHUNK)?;
+        for id in scan.feed(&iq) {
+            if live {
+                eprint!("\r\x1b[K");
+            }
+            log(format!("Heard station ID {id}"));
+        }
+    }
+    if live {
+        eprint!("\r\x1b[K");
+    }
+    drop(sdr); // librtlsdr prints a line on closing; keep it above the report
+    let text: String = scan.report().iter().map(|l| format!("{l}\n")).collect();
+    std::io::stdout().write_all(text.as_bytes()).map_err(|e| format!("cannot write output: {e}"))
+}
+
+fn run(args: &Args) -> Result<(), String> {
+    if args.table && !std::io::stdout().is_terminal() {
+        return Err("--table needs a terminal; use --json to write to a file or pipe".into());
+    }
+    let mut sdr = open_radio(args)?;
+    let mut tracker = Tracker::new(args.id, args.max_missed, FS as f64);
+    tune(&mut sdr, tracker.channel(), args, "")?;
+    sdr.reset_buffer()?;
+    log(format!(
+        "Listening for {} on ch {} {:.4} MHz (the first packet can take up to {:.0} s \
+         while the station hops to this channel)",
+        args.id.map_or("any station".into(), |id| format!("ID {id}")),
+        tracker.channel(),
+        channel_mhz(tracker.channel(), args),
+        tracker.cycle()
     ));
 
     let start = Instant::now(); // monotonic, so clock changes cannot break tracking
@@ -340,17 +389,13 @@ fn run(args: &Args) -> Result<(), String> {
     let mut iq = Vec::with_capacity(CHUNK);
     let mut stats = Stats::default();
     let mut rain = RainMeter::default();
-    let mut expected: Option<f64> = None; // next packet time while tracking
-    let mut misses = 0;
-    let mut confirmed = false; // a second packet arrived where we expected it
-    let mut parked = seq; // where we searched before the current lock
-    let mut failed_locks = 0u32;
+    let mut shown_id = None; // whose readings we have been collecting
     let (mut n_ours, mut n_other) = (0u64, 0u64);
     let mut last_ok: Option<f64> = None;
     let mut warned = false;
     let mut last_status = 0.0;
     let mut screen = match args.table {
-        true => Some(table::Screen::open(args.id, local_clock(unix_time()))?),
+        true => Some(table::Screen::open(local_clock(unix_time()))?),
         false => None,
     };
 
@@ -360,102 +405,104 @@ fn run(args: &Args) -> Result<(), String> {
         if args.verbose {
             if let Some(snr) = stats.add(&iq) {
                 if args.bursts {
-                    log(format!("  burst on ch {}: +{snr:.0} dB over noise", channel(seq)));
+                    log(format!("  burst on ch {}: +{snr:.0} dB over noise", tracker.channel()));
                 }
             }
         }
 
+        let afc_before = demod.afc_hz;
         for pkt in demod.process(&iq) {
             let age = (demod.n - pkt.abs_idx) as f64 / FS as f64;
             let mut msg = decode(&pkt.data, args.vue);
-            if msg.id == args.id {
+            let channel = tracker.channel(); // where it was received
+            let heard = tracker.packet(msg.id, t_end - age, pkt.offset_hz);
+            if let Heard::OffSchedule(secs) = heard {
+                demod.afc_hz = afc_before;
+                if args.verbose {
+                    log(format!("  (ignored a packet {secs:+.1} s off schedule)"));
+                }
+                continue;
+            }
+            let ours = heard != Heard::OtherStation;
+            if ours {
+                if shown_id != Some(msg.id) {
+                    // never mix the readings of two stations
+                    shown_id = Some(msg.id);
+                    rain = RainMeter::default();
+                    if let Some(s) = &mut screen {
+                        s.follow(msg.id);
+                    }
+                }
                 rain.update(&mut msg);
             }
             let rx = Reception {
                 time: wall_end - age,
-                channel: Some(channel(seq)),
+                channel: Some(channel),
                 freq_err_hz: pkt.freq_err_hz,
                 afc_hz: demod.afc_hz,
             };
             match &mut screen {
-                Some(s) if msg.id == args.id => s.packet(&msg, t_end - age, &local_clock(rx.time)),
+                Some(s) if ours => s.packet(&msg, t_end - age, &local_clock(rx.time)),
                 Some(_) => {}
                 None => emit(&msg, &rx, args)?,
             }
-            if msg.id != args.id {
+            if !ours {
                 n_other += 1;
+                // its frequency offset must not throw off reception of our station
+                if tracker.is_following() {
+                    demod.afc_hz = afc_before;
+                } else {
+                    demod.unlock();
+                }
                 if args.verbose {
-                    log(format!(
-                        "  (packet from ID {}, not ID {}; staying on this channel)",
-                        msg.id, args.id
-                    ));
+                    log(format!("  (packet from ID {}, not the station we follow)", msg.id));
                 }
                 continue;
             }
-            if expected.is_some() {
-                confirmed = true;
-                failed_locks = 0;
-            } else {
-                confirmed = false;
-                parked = seq;
-                // Every other try takes the channel at face value, in case the
-                // dongle's own error is so large that it looks like a leak.
-                if failed_locks % 2 == 0 {
-                    let (ch, error_hz) = true_channel(channel(seq), pkt.offset_hz, FS as f64);
-                    if ch != channel(seq) {
-                        if screen.is_none() {
-                            log(format!("Packet leaked from ch {ch} into ch {}", channel(seq)));
-                        }
-                        seq = HOP_PATTERN.iter().position(|&c| c == ch).unwrap_or(seq);
-                        demod.afc_hz = error_hz;
+            n_ours += 1;
+            last_ok = Some(t_end - age);
+            if let Heard::Found { leaked_from, error_hz } = heard {
+                if let Some(from) = leaked_from {
+                    demod.afc_hz = error_hz;
+                    if screen.is_none() {
+                        log(format!("Packet leaked from ch {from} into ch {channel}"));
                     }
                 }
                 if screen.is_none() {
-                    log(format!("*** Got ID {} - now following the hop sequence", args.id));
+                    log(format!("*** Got ID {} - now following the hop sequence", msg.id));
                 }
             }
-            misses = 0;
-            n_ours += 1;
-            last_ok = Some(t_end - age);
-            expected = Some(t_end - age + interval);
-            seq += 1;
-            tune(&mut sdr, seq, args, "next hop")?;
+            tune(&mut sdr, tracker.channel(), args, "next hop")?;
         }
 
-        if let Some(due) = expected.filter(|due| now() > due + WINDOW) {
-            misses += 1;
-            if !confirmed && misses >= UNCONFIRMED_MISSES {
-                expected = None;
-                failed_locks += 1;
-                seq = parked;
-                demod.unlock();
-                tune(&mut sdr, seq, args, "that lock was wrong, searching again")?;
-            } else if misses > args.max_missed {
-                expected = None;
-                demod.unlock();
-                if screen.is_none() {
-                    log(format!(
-                        "Lost sync after {} misses; parked on ch {} {:.4} MHz to re-acquire",
-                        misses - 1, channel(seq), channel_hz(seq, args) as f64 / 1e6
-                    ));
+        if let Some(timeout) = tracker.tick(now()) {
+            let why = match timeout {
+                Timeout::Missed => {
+                    if let Some(s) = screen.as_mut().filter(|_| tracker.is_confirmed()) {
+                        s.missed();
+                    }
+                    format!("MISSED packet, {} in a row", tracker.misses())
                 }
-            } else {
-                expected = Some(due + interval);
-                if let Some(s) = screen.as_mut().filter(|_| confirmed) {
-                    s.missed();
+                Timeout::WrongLock => "that lock was wrong, searching again".into(),
+                Timeout::Lost => "lost the station, searching again".into(),
+                Timeout::NextChannel => "nothing heard, searching on another channel".into(),
+            };
+            if timeout != Timeout::Missed {
+                demod.unlock();
+                if screen.is_none() && !args.verbose {
+                    log(&why);
                 }
-                seq += 1;
-                tune(&mut sdr, seq, args, &format!("MISSED packet, {misses} in a row"))?;
             }
+            tune(&mut sdr, tracker.channel(), args, &why)?;
         }
 
         let t = now();
         if let Some(s) = &mut screen {
             let status = table::Status {
-                tracking: expected.is_some(),
-                misses,
-                channel: channel(seq),
-                mhz: channel_hz(seq, args) as f64 / 1e6,
+                tracking: tracker.is_following(),
+                misses: tracker.misses(),
+                channel: tracker.channel(),
+                mhz: channel_mhz(tracker.channel(), args),
             };
             s.refresh(&status, t, &local_clock(unix_time()))?;
         }
@@ -465,16 +512,17 @@ fn run(args: &Args) -> Result<(), String> {
             let diag = std::mem::take(&mut demod.diag);
             let mut line = format!(
                 "[{}] ch {:2} {:.4} MHz | noise {:6.1} dBFS peak {:6.1} | bursts {}",
-                if expected.is_some() { "TRACKING" } else { "HUNTING " },
-                channel(seq), channel_hz(seq, args) as f64 / 1e6,
+                if tracker.is_following() { "TRACKING" } else { "HUNTING " },
+                tracker.channel(), channel_mhz(tracker.channel(), args),
                 median(&st.floors_db), db(st.peak), st.bursts
             );
             if st.bursts > 0 {
                 line += &format!(" (best +{:.0} dB)", st.best_db);
             }
             line += &format!(
-                " | sync {} crc-fail {} | afc {:+.0} Hz | pkts ID{}:{n_ours} other:{n_other}",
-                diag.n_sync, diag.n_crc_fail, demod.afc_hz, args.id
+                " | sync {} crc-fail {} | afc {:+.0} Hz | pkts {}:{n_ours} other:{n_other}",
+                diag.n_sync, diag.n_crc_fail, demod.afc_hz,
+                tracker.id().map_or("any ID".into(), |id| format!("ID{id}"))
             );
             let clip = 100.0 * st.clipped as f64 / st.samples.max(1) as f64;
             if clip > 0.1 {
@@ -493,7 +541,7 @@ fn run(args: &Args) -> Result<(), String> {
                 let jumps: Vec<String> = diag.coarse.iter().map(|c| format!("{c:+.0}")).collect();
                 log(format!("    coarse AFC jumps: {} Hz", jumps.join(", ")));
             }
-            if last_ok.is_none() && !warned && t > cycle + 10.0 {
+            if last_ok.is_none() && !warned && t > tracker.cycle() + 10.0 {
                 warned = true;
                 log("    No packet after a full hop cycle. Check: --id matches the ISS DIP \
                      switches/console channel, antenna attached, try --gain 30..49.6, and that \
@@ -552,6 +600,7 @@ fn main() -> ExitCode {
     }
     let result = match &args.replay {
         Some(path) => replay(path, &args),
+        None if args.scan => run_scan(&args),
         None => run(&args),
     };
     match result {

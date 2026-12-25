@@ -1,8 +1,7 @@
 # davis-rtlsdr (Rust)
 
 Receives and decodes Davis Vantage Pro2 / Vue ISS packets (US 902-928 MHz) with
-an RTL-SDR dongle, following the station's 51-channel hop sequence. Rust port of
-`../davis-rtlsdr/davis_rtlsdr.py`, with the same options and output.
+an RTL-SDR dongle, following the station's 51-channel hop sequence.
 
 Build (needs `cargo` and `librtlsdr-dev`):
 
@@ -10,9 +9,11 @@ Build (needs `cargo` and `librtlsdr-dev`):
 
 Run:
 
-    target/release/davis-rtlsdr              # transmitter ID 1, with status lines
+    target/release/davis-rtlsdr              # follow the first station heard, with status lines
+    target/release/davis-rtlsdr --scan       # which stations are in range, and their IDs
     target/release/davis-rtlsdr --table      # weather table that updates in place
     target/release/davis-rtlsdr -q --json    # one JSON object per packet, nothing else
+    target/release/davis-rtlsdr --id 3       # follow only the station with this ID
     target/release/davis-rtlsdr --help
 
 Test without a radio:

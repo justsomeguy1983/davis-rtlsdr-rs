@@ -65,6 +65,8 @@ pub struct Packet {
     pub freq_err_hz: f64,
     /// Carrier offset from the tuned channel, including the correction applied.
     pub offset_hz: f64,
+    /// Strength over the noise floor.
+    pub snr_db: f64,
 }
 
 /// Counters for the status line; the receiver takes and resets them.
@@ -183,10 +185,14 @@ impl Demod {
         let floor = median(&power) + 1e-12;
         let mut pkts = Vec::new();
         for run in runs {
-            // Only count syncs with real RF behind them: noise matches by chance.
+            // Skip matches without real RF behind them. Noise matches the sync word
+            // several times a second, and now and then even passes the CRC.
             let span = &power[run.start..run.start + PKT_SAMPLES];
-            let energetic = span.iter().sum::<f32>() / PKT_SAMPLES as f32 > 4.0 * floor;
-            self.diag.n_sync += u32::from(energetic);
+            let strength = span.iter().sum::<f32>() / PKT_SAMPLES as f32 / floor;
+            if strength < 4.0 {
+                continue;
+            }
+            self.diag.n_sync += 1;
 
             // Matches come in runs around the symbol centre: try from the middle out.
             let mid = run.start + run.len() / 2;
@@ -204,13 +210,11 @@ impl Demod {
                 last_bad = data;
             }
             let Some((p, data, carrier)) = found else {
-                if energetic {
-                    self.diag.n_crc_fail += 1;
-                    if self.diag.bad.len() == 5 {
-                        self.diag.bad.remove(0);
-                    }
-                    self.diag.bad.push(last_bad);
+                self.diag.n_crc_fail += 1;
+                if self.diag.bad.len() == 5 {
+                    self.diag.bad.remove(0);
                 }
+                self.diag.bad.push(last_bad);
                 continue;
             };
 
@@ -225,8 +229,9 @@ impl Demod {
             self.recent.push((abs_idx, data));
             let freq_err_hz = carrier * FS as f64 / TAU;
             let offset_hz = self.afc_hz + freq_err_hz;
+            let snr_db = 10.0 * f64::from(strength).log10();
             self.adjust_afc(0.5 * freq_err_hz);
-            pkts.push(Packet { abs_idx, data, freq_err_hz, offset_hz });
+            pkts.push(Packet { abs_idx, data, freq_err_hz, offset_hz, snr_db });
         }
         pkts
     }
