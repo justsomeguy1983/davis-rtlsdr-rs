@@ -6,6 +6,7 @@
 
 use crate::demod::{Demod, Iq};
 use crate::protocol::{decode, Value, N_HOPS};
+use crate::state::State;
 use crate::table::describe;
 use std::collections::BTreeMap;
 
@@ -23,12 +24,14 @@ struct Station {
 pub struct Scan {
     demod: Demod,
     vue: bool,
+    /// Tells which stations are known to be a Vue.
+    known: State,
     found: BTreeMap<u8, Station>,
 }
 
 impl Scan {
-    pub fn new(vue: bool) -> Self {
-        Scan { demod: Demod::new(), vue, found: BTreeMap::new() }
+    pub fn new(vue: bool, known: State) -> Self {
+        Scan { demod: Demod::new(), vue, known, found: BTreeMap::new() }
     }
 
     /// Feed samples; returns the IDs heard for the first time.
@@ -38,7 +41,8 @@ impl Scan {
             // The next packet may come from another station, or leak in from
             // another channel, at a very different frequency offset.
             self.demod.unlock();
-            let msg = decode(&pkt.data, self.vue);
+            let sender = (pkt.data[0] & 7) + 1;
+            let msg = decode(&pkt.data, self.vue || self.known.is_vue(sender));
             let station = self.found.entry(msg.id).or_insert_with(|| {
                 new.push(msg.id);
                 Station { packets: 0, snr_db: f64::MIN, battery_low: false, readings: Vec::new() }
@@ -99,7 +103,7 @@ mod tests {
         let temp = [0x80, 0x05, 0x80, 0x2D, 0x5A, 0x00];
         let other = [0x82, 0x03, 0x40, 0x2D, 0x5A, 0x00];
         let hum = [0xA0, 0x07, 0x80, 0xE2, 0x3B, 0x00];
-        let mut scan = Scan::new(false);
+        let mut scan = Scan::new(false, State::default());
         let mut new = Vec::new();
         for (packet, offset) in [(temp, -62e3), (other, -5e3), (hum, 9e3)] {
             let iq = synth(&[with_crc(packet)], offset, 20.0);
@@ -117,6 +121,6 @@ mod tests {
 
     #[test]
     fn reports_when_nothing_is_heard() {
-        assert!(Scan::new(false).report()[0].starts_with("No Davis stations"));
+        assert!(Scan::new(false, State::default()).report()[0].starts_with("No Davis stations"));
     }
 }

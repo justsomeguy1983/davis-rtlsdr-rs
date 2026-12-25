@@ -71,6 +71,12 @@ pub struct Message {
 }
 
 impl Message {
+    /// Whether this carries a reading that only the Vantage Vue sends: supercap
+    /// or solar cell voltage (according to weewx-rtldavis).
+    pub fn is_vue_only(&self) -> bool {
+        self.fields.iter().any(|(k, _)| matches!(*k, "supercap_v" | "solar_cell_v"))
+    }
+
     pub fn rain_count(&self) -> Option<i64> {
         self.fields.iter().find_map(|(k, v)| match v {
             Value::Int(n) if *k == "rain_count" => Some(*n),

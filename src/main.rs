@@ -7,10 +7,12 @@
 //! which the last 2 are a CRC-16/CCITT.
 
 mod demod;
+mod http;
 mod protocol;
 mod rtlsdr;
 mod scan;
 mod selftest;
+mod state;
 mod table;
 mod tracker;
 
@@ -20,6 +22,7 @@ use std::ffi::{c_char, c_int, c_long};
 use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::PoisonError;
 use tracker::{Heard, Timeout, Tracker};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -36,10 +39,13 @@ Usage: davis-rtlsdr [options]
   --ppm N         dongle frequency correction, ppm
   --fc HZ         extra fixed tuning offset, Hz
   --device N      RTL-SDR device index (default 0)
-  --vue           Vantage Vue wind-direction formula
+  --vue           the station is a Vantage Vue (else found out in a few minutes
+                  and remembered); affects the wind direction
   --maxmissed N   packets missed in a row before searching again (default 12)
   -t, --table     show a table that updates in place
   --scan          list the stations in range and their IDs (2.6 minutes)
+  --http PORT     serve the latest readings as JSON at http://HOST:PORT/current
+                  (or --http ADDRESS:PORT to listen on one address only)
   --json          one JSON object per line
   -q, --quiet     only print decoded packets
   -v, --verbose   diagnostic output (default)
@@ -61,6 +67,7 @@ struct Args {
     json: bool,
     table: bool,
     scan: bool,
+    http: Option<String>,
     verbose: bool,
     status: f64,
     bursts: bool,
@@ -82,6 +89,7 @@ impl Args {
             json: false,
             table: false,
             scan: false,
+            http: None,
             verbose: true,
             status: 5.0,
             bursts: false,
@@ -107,6 +115,7 @@ impl Args {
                 "--device" => a.device = number(&name, &value()?)?,
                 "--maxmissed" => a.max_missed = number(&name, &value()?)?,
                 "--status" => a.status = number(&name, &value()?)?,
+                "--http" => a.http = Some(http::address(&value()?)),
                 "--replay" => a.replay = Some(value()?),
                 "--vue" => a.vue = true,
                 "--json" => a.json = true,
@@ -128,6 +137,9 @@ impl Args {
         }
         if a.scan && (a.table || a.json || a.replay.is_some()) {
             return Err("--scan cannot be combined with --table, --json or --replay".into());
+        }
+        if a.http.is_some() && (a.scan || a.replay.is_some()) {
+            return Err("--http cannot be combined with --scan or --replay".into());
         }
         if a.table {
             if a.json || a.replay.is_some() {
@@ -174,6 +186,7 @@ struct Tm {
 extern "C" {
     fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
     fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
+    fn gmtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -182,16 +195,36 @@ extern "C" fn on_signal(_: c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
-fn local_clock(unix: f64) -> String {
+type BreakDown = unsafe extern "C" fn(*const i64, *mut Tm) -> *mut Tm;
+
+/// Date and time of day, in local time or UTC depending on `convert`.
+fn date_time(unix: f64, convert: BreakDown) -> Option<(String, String)> {
     let secs = unix as i64;
     // SAFETY: Tm matches glibc's 64-bit `struct tm`, for which all-zero is valid;
     // both pointers are valid for the call.
-    let (tm, ok) = unsafe {
+    let tm = unsafe {
         let mut tm: Tm = std::mem::zeroed();
-        let ok = !localtime_r(&secs, &mut tm).is_null();
-        (tm, ok)
+        if convert(&secs, &mut tm).is_null() {
+            return None;
+        }
+        tm
     };
-    if ok { format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec) } else { "??:??:??".into() }
+    Some((
+        format!("{:04}-{:02}-{:02}", tm.year + 1900, tm.mon + 1, tm.mday),
+        format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec),
+    ))
+}
+
+fn local_clock(unix: f64) -> String {
+    date_time(unix, localtime_r).map_or("??:??:??".into(), |(_, time)| time)
+}
+
+fn local_day(unix: f64) -> String {
+    date_time(unix, localtime_r).map_or(String::new(), |(day, _)| day)
+}
+
+fn utc_stamp(unix: f64) -> Option<String> {
+    date_time(unix, gmtime_r).map(|(day, time)| format!("{day}T{time}Z"))
 }
 
 // ---------------------------------------------------------------- output
@@ -238,6 +271,11 @@ fn emit(msg: &Message, rx: &Reception, args: &Args) -> Result<(), String> {
     writeln!(out, "{line}").and_then(|()| out.flush()).map_err(|e| format!("cannot write output: {e}"))
 }
 
+/// Rain from bucket tips of 0.01 in.
+fn inches(tips: i64) -> Value {
+    Value::Float(round_to(tips as f64 * 0.01, 2))
+}
+
 /// Adds the rainfall since the previous rain packet.
 #[derive(Default)]
 struct RainMeter {
@@ -249,7 +287,7 @@ impl RainMeter {
         if let Some(count) = msg.rain_count() {
             if let Some(last) = self.last {
                 let tips = (count - last).rem_euclid(128);
-                msg.fields.push(("rain_in", Value::Float(round_to(tips as f64 * 0.01, 2))));
+                msg.fields.push(("rain_in", inches(tips)));
             }
             self.last = Some(count);
         }
@@ -338,7 +376,7 @@ fn run_scan(args: &Args) -> Result<(), String> {
     ));
     let live = std::io::stderr().is_terminal(); // show a countdown
     let start = Instant::now();
-    let mut scan = scan::Scan::new(args.vue);
+    let mut scan = scan::Scan::new(args.vue, state::State::load(state::default_path())?);
     let mut iq = Vec::with_capacity(CHUNK);
     let mut shown = u64::MAX;
     while !STOP.load(Ordering::Relaxed) {
@@ -370,6 +408,14 @@ fn run(args: &Args) -> Result<(), String> {
     if args.table && !std::io::stdout().is_terminal() {
         return Err("--table needs a terminal; use --json to write to a file or pipe".into());
     }
+    let mut state = state::State::load(state::default_path())?;
+    let mut save_failed = false;
+    let web = http::Shared::default();
+    if let Some(address) = &args.http {
+        let bound = http::serve(address, web.clone())?;
+        log(format!("Serving the latest readings at http://{bound}/current"));
+    }
+
     let mut sdr = open_radio(args)?;
     let mut tracker = Tracker::new(args.id, args.max_missed, FS as f64);
     tune(&mut sdr, tracker.channel(), args, "")?;
@@ -388,7 +434,7 @@ fn run(args: &Args) -> Result<(), String> {
     let mut demod = Demod::new();
     let mut iq = Vec::with_capacity(CHUNK);
     let mut stats = Stats::default();
-    let mut rain = RainMeter::default();
+    let mut rain_started = false; // got a rain count from this station in this run
     let mut shown_id = None; // whose readings we have been collecting
     let (mut n_ours, mut n_other) = (0u64, 0u64);
     let mut last_ok: Option<f64> = None;
@@ -413,7 +459,8 @@ fn run(args: &Args) -> Result<(), String> {
         let afc_before = demod.afc_hz;
         for pkt in demod.process(&iq) {
             let age = (demod.n - pkt.abs_idx) as f64 / FS as f64;
-            let mut msg = decode(&pkt.data, args.vue);
+            let sender = (pkt.data[0] & 7) + 1;
+            let mut msg = decode(&pkt.data, args.vue || state.is_vue(sender));
             let channel = tracker.channel(); // where it was received
             let heard = tracker.packet(msg.id, t_end - age, pkt.offset_hz);
             if let Heard::OffSchedule(secs) = heard {
@@ -428,12 +475,39 @@ fn run(args: &Args) -> Result<(), String> {
                 if shown_id != Some(msg.id) {
                     // never mix the readings of two stations
                     shown_id = Some(msg.id);
-                    rain = RainMeter::default();
+                    rain_started = false;
+                    *web.lock().unwrap_or_else(PoisonError::into_inner) = http::Latest::default();
                     if let Some(s) = &mut screen {
                         s.follow(msg.id);
                     }
                 }
-                rain.update(&mut msg);
+                // Only trust packets that came on schedule with this: it is for good.
+                if heard == Heard::Expected && msg.is_vue_only() && !state.is_vue(msg.id) {
+                    state.set_vue(msg.id);
+                    msg = decode(&pkt.data, true);
+                    if screen.is_none() {
+                        log(format!("Station {} is a Vantage Vue; remembering that", msg.id));
+                    }
+                }
+                let time = wall_end - age;
+                let day = local_day(time);
+                if let Some(count) = msg.rain_count() {
+                    let tips = state.rain(msg.id, count, time, &day);
+                    if rain_started {
+                        msg.fields.push(("rain_in", inches(tips)));
+                    }
+                    rain_started = true;
+                    if let Some(today) = state.tips_on(msg.id, &day) {
+                        msg.fields.push(("rain_today_in", inches(today)));
+                    }
+                }
+                let mut latest = web.lock().unwrap_or_else(PoisonError::into_inner);
+                latest.id = Some(msg.id);
+                latest.vue = args.vue || state.is_vue(msg.id);
+                latest.battery_ok = Some(!msg.battery_low);
+                latest.last_packet = utc_stamp(time);
+                latest.rain_today_in = state.tips_on(msg.id, &day).map(|t| inches(t).as_f64());
+                latest.readings.extend(msg.fields.iter().cloned());
             }
             let rx = Reception {
                 time: wall_end - age,
@@ -496,6 +570,15 @@ fn run(args: &Args) -> Result<(), String> {
             tune(&mut sdr, tracker.channel(), args, &why)?;
         }
 
+        web.lock().unwrap_or_else(PoisonError::into_inner).receiving =
+            tracker.is_following() && tracker.misses() < 3;
+        if let Err(e) = state.save_if_due(wall_end) {
+            if !save_failed && screen.is_none() {
+                log(format!("{e} (rain totals will not survive a restart)"));
+            }
+            save_failed = true;
+        }
+
         let t = now();
         if let Some(s) = &mut screen {
             let status = table::Status {
@@ -549,7 +632,7 @@ fn run(args: &Args) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    state.save(unix_time())
 }
 
 fn replay(path: &str, args: &Args) -> Result<(), String> {

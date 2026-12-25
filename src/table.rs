@@ -40,13 +40,14 @@ const DIRECTION: &str = "wind_dir_deg";
 const RAIN_TOTAL: &str = "rain_total";
 const BATTERY: &str = "battery";
 
-const ROWS: [RowSpec; 12] = [
+const ROWS: [RowSpec; 13] = [
     row("temp_f", "Temperature", " °F", 1, Extremes::Both, true),
     row("humidity_pct", "Humidity", " %", 1, Extremes::Both, true),
     row("wind_speed_mph", "Wind speed", " mph", 0, Extremes::High, true),
     row(DIRECTION, "Wind direction", "°", 0, Extremes::None, true),
     row("wind_gust_mph", "Wind gust", " mph", 0, Extremes::High, true),
     row("rain_rate_in_hr", "Rain rate", " in/hr", 2, Extremes::High, true),
+    row("rain_today_in", "Rain today", " in", 2, Extremes::None, true),
     row(RAIN_TOTAL, "Rain since start", " in", 2, Extremes::None, true),
     row("uv_index", "UV index", "", 1, Extremes::High, false),
     row("solar_w_m2", "Solar radiation", " W/m²", 0, Extremes::High, false),
