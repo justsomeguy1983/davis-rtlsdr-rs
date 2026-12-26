@@ -1,6 +1,6 @@
 # davis-rtlsdr
 
-Live weather from your Davis Vantage Vue or Vantage Pro2, received directly with a
+Live weather from your wireless Davis Vantage Pro2 or Vantage Vue, received directly with a
 cheap RTL-SDR USB dongle. No Davis console, no WeatherLink subscription, no cloud.
 
 ```
@@ -13,7 +13,7 @@ cheap RTL-SDR USB dongle. No Davis console, no WeatherLink subscription, no clou
  │  Temperature       │     39.6 °F │    39.2 │    39.6 │ 08:57:15 │    8 s │
  │  Humidity          │      67.4 % │    66.8 │    67.4 │ 08:56:34 │   49 s │
  │* Wind speed        │       2 mph │         │       5 │ 08:57:23 │    0 s │
- │* Wind direction    │    346° NNW │         │         │ 08:57:23 │    0 s │
+ │* Wind direction    │    340° NNW │         │         │ 08:57:23 │    0 s │
  │  Wind gust         │       5 mph │         │       5 │ 08:57:10 │   13 s │
  │* Rain rate         │  0.00 in/hr │         │    0.00 │ 08:57:23 │    0 s │
  │  Rain today        │     0.00 in │         │         │ 08:57:18 │    5 s │
@@ -27,20 +27,20 @@ cheap RTL-SDR USB dongle. No Davis console, no WeatherLink subscription, no clou
 
 - **Nearly every packet.** The station hops between 51 channels, and this follows
   it, so you get a wind reading about every 2.5 seconds.
-- **No setup.** It finds your station, its ID and whether it is a Vue by itself.
+- **No setup.** It finds your station and its ID by itself.
 - **Works with dashboards.** The latest readings are available as JSON over HTTP,
   with [ready-made settings for Homepage](#homepage).
 - **Rain today** is remembered when you restart it.
 
 ## What you need
 
-- **A Davis Vantage Vue or Vantage Pro2 for the US market** (902-928 MHz).
+- **A wireless Davis Vantage Pro2 or a Vantage Vue for the US market** (902-928 MHz).
   Stations for Europe and other regions use other frequencies and will not work.
 - **An RTL-SDR dongle** with an antenna that is reasonable for 915 MHz.
 - **A 64-bit Linux computer.**
 
-Tested with a Vantage Vue, an RTL-SDR Blog V4 (R828D tuner) and an older R820T
-dongle, on Debian 13. The Vantage Pro2 uses the same protocol, but nobody has
+Tested with a wireless Vantage Pro2, an RTL-SDR Blog V4 (R828D tuner) and an older
+R820T dongle, on Debian 13. The Vantage Vue uses the same protocol, but nobody has
 reported trying it yet. Neither has a Raspberry Pi. If you do, please open an issue
 and say how it went.
 
@@ -78,6 +78,7 @@ or two. Press Ctrl+C to stop.
 | `davis-rtlsdr --table` | Table that updates in place |
 | `davis-rtlsdr --scan` | Lists the stations in range and their IDs |
 | `davis-rtlsdr --id 3 --table` | Follows only the station with ID 3 |
+| `davis-rtlsdr --vue --table` | For a Vantage Vue, which reports wind direction differently |
 | `davis-rtlsdr --http 8080` | Serves the latest readings at `http://HOST:8080/current` |
 | `davis-rtlsdr -q --json` | Prints one JSON object per packet |
 | `davis-rtlsdr --help` | Shows all options |
@@ -90,10 +91,9 @@ then `--id` to pick yours. Without `--id`, it follows the first station it hears
 `GET /current` returns the latest value of everything:
 
 ```json
-{"temp_f": 36.6, "humidity": 77.2, "wind_mph": 0, "wind_dir_deg": 163.4,
+{"temp_f": 36.6, "humidity": 77.2, "wind_mph": 0, "wind_dir_deg": 164.5,
  "gust_mph": 2, "rain_rate_in_hr": 0.0, "rain_today_in": 0.0, "battery_ok": true,
- "last_packet": "2026-12-26T00:48:08Z", "receiving": true, "station_id": 1,
- "is_vue": true}
+ "last_packet": "2026-12-26T00:48:08Z", "receiving": true, "station_id": 1}
 ```
 
 - A reading that has not arrived yet is `null`.
@@ -173,8 +173,7 @@ that output in an [issue](https://github.com/justsomeguy1983/davis-rtlsdr-rs/iss
   begins at midnight, local time.
 - Rain that falls while the program is off is added when it starts again on the same
   day, up to 1.27 inches. If it was off across midnight, that rain is left out.
-- Today's rain and which stations are a Vue are kept in
-  `~/.local/state/davis-rtlsdr/stations`.
+- Today's rain is kept in `~/.local/state/davis-rtlsdr/stations`.
 - Rain assumes the US bucket, 0.01 inch per tip.
 
 ## Development

@@ -1,4 +1,4 @@
-//! What is remembered about each station between runs: its model and today's rain.
+//! What is remembered between runs: today's rain at each station.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -19,16 +19,10 @@ struct Rain {
     seen: f64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Station {
-    vue: bool,
-    rain: Option<Rain>,
-}
-
 #[derive(Default)]
 pub struct State {
     path: Option<PathBuf>,
-    stations: BTreeMap<u8, Station>,
+    stations: BTreeMap<u8, Rain>,
     changed: bool,
     saved_at: f64,
 }
@@ -54,27 +48,17 @@ impl State {
         Ok(state)
     }
 
-    pub fn is_vue(&self, id: u8) -> bool {
-        self.stations.get(&id).is_some_and(|s| s.vue)
-    }
-
-    pub fn set_vue(&mut self, id: u8) {
-        self.stations.entry(id).or_default().vue = true;
-        self.changed = true;
-    }
-
     /// Bucket tips on `day`, or None if no rain packet was ever received.
     pub fn tips_on(&self, id: u8, day: &str) -> Option<i64> {
-        let rain = self.stations.get(&id)?.rain.as_ref()?;
+        let rain = self.stations.get(&id)?;
         Some(if rain.day == day { rain.tips } else { 0 })
     }
 
     /// Take in the station's rain counter, received at Unix time `now` on local
     /// date `day`. Returns the tips since the previous count, also across runs.
     pub fn rain(&mut self, id: u8, count: i64, now: f64, day: &str) -> i64 {
-        let slot = &mut self.stations.entry(id).or_default().rain;
-        let Some(old) = slot else {
-            *slot = Some(Rain { count, day: day.into(), tips: 0, seen: now });
+        let Some(old) = self.stations.get_mut(&id) else {
+            self.stations.insert(id, Rain { count, day: day.into(), tips: 0, seen: now });
             self.changed = true;
             return 0;
         };
@@ -127,36 +111,31 @@ impl State {
     }
 }
 
-fn format(stations: &BTreeMap<u8, Station>) -> String {
-    let mut out = String::from("# davis-rtlsdr: station models and today's rain (0.01 in tips)\n");
-    for (id, s) in stations {
-        out += &format!("id={id} vue={}", u8::from(s.vue));
-        if let Some(r) = &s.rain {
-            out += &format!(" count={} day={} tips={} seen={:.0}", r.count, r.day, r.tips, r.seen);
-        }
-        out += "\n";
+fn format(stations: &BTreeMap<u8, Rain>) -> String {
+    let mut out = String::from("# davis-rtlsdr: today's rain in tips of 0.01 in\n");
+    for (id, r) in stations {
+        out += &format!(
+            "id={id} count={} day={} tips={} seen={:.0}\n",
+            r.count, r.day, r.tips, r.seen
+        );
     }
     out
 }
 
 /// Reads what it can; damaged lines are skipped.
-fn parse(text: &str) -> BTreeMap<u8, Station> {
-    let mut stations = BTreeMap::new();
-    for line in text.lines().filter(|l| !l.starts_with('#')) {
+fn parse(text: &str) -> BTreeMap<u8, Rain> {
+    let station = |line: &str| {
         let map: BTreeMap<&str, &str> =
             line.split_whitespace().filter_map(|w| w.split_once('=')).collect();
-        let Some(id) = map.get("id").and_then(|v| v.parse().ok()) else { continue };
-        let rain = || {
-            Some(Rain {
-                count: map.get("count")?.parse().ok()?,
-                day: map.get("day")?.to_string(),
-                tips: map.get("tips")?.parse().ok()?,
-                seen: map.get("seen")?.parse().ok()?,
-            })
+        let rain = Rain {
+            count: map.get("count")?.parse().ok()?,
+            day: map.get("day")?.to_string(),
+            tips: map.get("tips")?.parse().ok()?,
+            seen: map.get("seen")?.parse().ok()?,
         };
-        stations.insert(id, Station { vue: map.get("vue") == Some(&"1"), rain: rain() });
-    }
-    stations
+        Some((map.get("id")?.parse().ok()?, rain))
+    };
+    text.lines().filter(|l| !l.starts_with('#')).filter_map(station).collect()
 }
 
 #[cfg(test)]
@@ -208,12 +187,9 @@ mod tests {
         let mut s = State::load(Some(path.clone())).unwrap();
         s.rain(1, 69, 100.0, D1);
         s.rain(1, 71, 110.0, D1);
-        s.set_vue(1);
-        s.set_vue(4);
         s.save_if_due(110.0).unwrap();
         let mut t = State::load(Some(path)).unwrap();
         assert_eq!(t.stations, s.stations);
-        assert!(t.is_vue(4) && !t.is_vue(2));
         t.rain(1, 72, 200.0, D1);
         assert_eq!(t.tips_on(1, D1), Some(3));
         std::fs::remove_dir_all(dir).unwrap();
@@ -221,8 +197,12 @@ mod tests {
 
     #[test]
     fn damaged_lines_are_skipped() {
-        let s = parse("garbage\nid=x vue=1\nid=2 vue=1 count=5 day=\n\nid=3 vue=0\n");
-        assert_eq!(s.keys().copied().collect::<Vec<_>>(), [2, 3]);
-        assert!(s[&2].vue && s[&2].rain.is_none());
+        // the middle one is from an earlier version, with a field no longer used
+        let s = parse(
+            "garbage\nid=x count=1 day=d tips=1 seen=1\n\
+             id=2 vue=1 count=5 day=2026-12-25 tips=3 seen=100\nid=3 count=5 day=\n",
+        );
+        assert_eq!(s.keys().copied().collect::<Vec<_>>(), [2]);
+        assert_eq!((s[&2].count, s[&2].tips), (5, 3));
     }
 }

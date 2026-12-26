@@ -26,7 +26,6 @@ const FIELDS: [(&str, &str); 6] = [
 #[derive(Clone, Default)]
 pub struct Latest {
     pub id: Option<u8>,
-    pub vue: bool,
     pub readings: BTreeMap<&'static str, Value>,
     pub rain_today_in: Option<f64>,
     pub battery_ok: Option<bool>,
@@ -48,7 +47,6 @@ impl Latest {
         parts.push(("last_packet", or_null(self.last_packet.as_ref().map(|t| format!("\"{t}\"")))));
         parts.push(("receiving", self.receiving.to_string()));
         parts.push(("station_id", or_null(self.id)));
-        parts.push(("is_vue", self.vue.to_string()));
         let body: Vec<String> = parts.iter().map(|(k, v)| format!("\"{k}\": {v}")).collect();
         format!("{{{}}}\n", body.join(", "))
     }

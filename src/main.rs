@@ -39,8 +39,8 @@ Usage: davis-rtlsdr [options]
   --ppm N         dongle frequency correction, ppm
   --fc HZ         extra fixed tuning offset, Hz
   --device N      RTL-SDR device index (default 0)
-  --vue           the station is a Vantage Vue (else found out in a few minutes
-                  and remembered); affects the wind direction
+  --vue           the station is a Vantage Vue, not a Vantage Pro2; it reports the
+                  wind direction differently
   --maxmissed N   packets missed in a row before searching again (default 12)
   -t, --table     show a table that updates in place
   --scan          list the stations in range and their IDs (2.6 minutes)
@@ -376,7 +376,7 @@ fn run_scan(args: &Args) -> Result<(), String> {
     ));
     let live = std::io::stderr().is_terminal(); // show a countdown
     let start = Instant::now();
-    let mut scan = scan::Scan::new(args.vue, state::State::load(state::default_path())?);
+    let mut scan = scan::Scan::new(args.vue);
     let mut iq = Vec::with_capacity(CHUNK);
     let mut shown = u64::MAX;
     while !STOP.load(Ordering::Relaxed) {
@@ -459,8 +459,7 @@ fn run(args: &Args) -> Result<(), String> {
         let afc_before = demod.afc_hz;
         for pkt in demod.process(&iq) {
             let age = (demod.n - pkt.abs_idx) as f64 / FS as f64;
-            let sender = (pkt.data[0] & 7) + 1;
-            let mut msg = decode(&pkt.data, args.vue || state.is_vue(sender));
+            let mut msg = decode(&pkt.data, args.vue);
             let channel = tracker.channel(); // where it was received
             let heard = tracker.packet(msg.id, t_end - age, pkt.offset_hz);
             if let Heard::OffSchedule(secs) = heard {
@@ -481,14 +480,6 @@ fn run(args: &Args) -> Result<(), String> {
                         s.follow(msg.id);
                     }
                 }
-                // Only trust packets that came on schedule with this: it is for good.
-                if heard == Heard::Expected && msg.is_vue_only() && !state.is_vue(msg.id) {
-                    state.set_vue(msg.id);
-                    msg = decode(&pkt.data, true);
-                    if screen.is_none() {
-                        log(format!("Station {} is a Vantage Vue; remembering that", msg.id));
-                    }
-                }
                 let time = wall_end - age;
                 let day = local_day(time);
                 if let Some(count) = msg.rain_count() {
@@ -503,7 +494,6 @@ fn run(args: &Args) -> Result<(), String> {
                 }
                 let mut latest = web.lock().unwrap_or_else(PoisonError::into_inner);
                 latest.id = Some(msg.id);
-                latest.vue = args.vue || state.is_vue(msg.id);
                 latest.battery_ok = Some(!msg.battery_low);
                 latest.last_packet = utc_stamp(time);
                 latest.rain_today_in = state.tips_on(msg.id, &day).map(|t| inches(t).as_f64());
