@@ -1,0 +1,17 @@
+# Runs davis-rtlsdr in the background, starting at boot. It is restarted when it
+# stops, for example because the dongle was unplugged. See "Run it all the time"
+# in the README.
+[Unit]
+Description=Davis weather station receiver
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.cargo/bin/davis-rtlsdr -q --http 8080
+# one line per packet; leave it out of the log
+StandardOutput=null
+StandardError=journal
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

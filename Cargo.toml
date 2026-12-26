@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.77"
 description = "Frequency-hopping receiver for Davis Vantage Pro2 / Vue ISS (US 902-928 MHz) on RTL-SDR"
 license = "GPL-3.0-only"
+repository = "https://github.com/justsomeguy1983/davis-rtlsdr-rs"
 
 [dependencies]
 
