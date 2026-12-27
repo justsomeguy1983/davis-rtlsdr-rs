@@ -13,13 +13,14 @@ const CLIENT_SECS: u64 = 3;
 const MAX_REQUEST: usize = 8192;
 
 /// Names in the JSON, and the readings they show.
-const FIELDS: [(&str, &str); 6] = [
+const FIELDS: [(&str, &str); 7] = [
     ("temp_f", "temp_f"),
     ("humidity", "humidity_pct"),
     ("wind_mph", "wind_speed_mph"),
     ("wind_dir_deg", "wind_dir_deg"),
     ("gust_mph", "wind_gust_mph"),
     ("rain_rate_in_hr", "rain_rate_in_hr"),
+    ("rain_count", "rain_count"),
 ];
 
 /// Latest value of everything, shared with the web server.
@@ -137,6 +138,7 @@ mod tests {
             let mut l = shared.lock().unwrap();
             l.readings.insert("temp_f", Value::Float(39.0));
             l.readings.insert("wind_speed_mph", Value::Int(4));
+            l.readings.insert("rain_count", Value::Int(73));
             l.rain_today_in = Some(0.0);
             l.battery_ok = Some(true);
             l.last_packet = Some("2026-12-25T19:43:05Z".into());
@@ -144,6 +146,7 @@ mod tests {
         let r = ask(addr, "GET /current?x=1 HTTP/1.1\r\n\r\n");
         for part in [
             "\"temp_f\": 39.0", "\"wind_mph\": 4", "\"rain_today_in\": 0.0",
+            "\"rain_count\": 73",
             "\"battery_ok\": true", "\"last_packet\": \"2026-12-25T19:43:05Z\"",
         ] {
             assert!(r.contains(part), "{part} missing in {r}");

@@ -92,11 +92,13 @@ then `--id` to pick yours. Without `--id`, it follows the first station it hears
 
 ```json
 {"temp_f": 36.6, "humidity": 77.2, "wind_mph": 0, "wind_dir_deg": 164.5,
- "gust_mph": 2, "rain_rate_in_hr": 0.0, "rain_today_in": 0.0, "battery_ok": true,
- "last_packet": "2026-12-26T00:48:08Z", "receiving": true, "station_id": 1}
+ "gust_mph": 2, "rain_rate_in_hr": 0.0, "rain_count": 69, "rain_today_in": 0.0,
+ "battery_ok": true, "last_packet": "2026-12-26T00:48:08Z", "receiving": true, "station_id": 1}
 ```
 
 - A reading that has not arrived yet is `null`.
+- `rain_count` is the station's own counter of bucket tips (0.01 in each). It goes back
+  to 0 after 127 and keeps counting while this program is not running.
 - When the signal is lost, the last readings stay. Check `receiving` or
   `last_packet` (in UTC) to see whether they are current.
 - There is no password or encryption. Use it on a network you trust, and do not make
